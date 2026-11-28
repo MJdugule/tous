@@ -48,11 +48,11 @@ const validate = (schema) => (req, res, next) => {
 export const validateUpdateProfileSchema = validate(
   Joi.object({
   // Screen 1
-  fullName: Joi.string().min(2).max(100).trim(),
+  fullName: Joi.string().min(2).max(100).trim().required(),
   age: Joi.number().integer().min(18).max(100),
-  gender: Joi.string().valid('male', 'female').lowercase(),
+  gender: Joi.string().valid('male', 'female').lowercase().required(),
   location: Joi.string().min(2).max(100).trim(),
-  aboutYou: Joi.string().min(10).max(500).trim(),
+  aboutYou: Joi.string().min(10).max(500).trim().required(),
 
   // Screen 2
   interests: Joi.array()

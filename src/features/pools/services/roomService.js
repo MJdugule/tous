@@ -7,9 +7,11 @@ import * as roomHelper from '../utilities/helpers/roomHelper.js';
 
 export class RoomService {
  async joinWaitingRoom (poolId, user, socketId, selfieUrl) {
-  if (!user || !user.gender) {
-    throw new PoolError('Update your profile to be able to join a pool.', 400);
+    console.log(!user || !user.isProfileComplete)
+  if (!user) {
+    throw new PoolError('Complete your profile to be able to join a pool.', 400);
   }
+  console.log([!user.isProfileComplete, "youiuiuy"])
 
   return this.assignUserToRoom({
     poolId,
@@ -22,9 +24,9 @@ export class RoomService {
 
   async assignUserToRoom  ({ poolId, userId, gender, socketId, selfieUrl }) {
   const pool = await poolHelper.findPoolById(poolId);
-  if (!pool) throw new AppError('Pool not found.', 402);
+  if (!pool) throw new PoolError('Pool not found.', 402);
   if (pool.status !== 'active') {
-    throw new AppError('This pool is not active yet.', 400);
+    throw new PoolError('This pool is not active yet.', 400);
   }
 
   // 1. Check or save one-time selfie verification for this pool

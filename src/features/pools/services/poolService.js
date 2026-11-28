@@ -37,7 +37,7 @@ export class PoolService {
   }
 
   async getAvailablePools(userId) {
-    const activeMembership = await roomHelper.findRoomMemberById(userId);
+    const activeMembership = await poolHelper.findVerifiedRoomForUserInPool(userId);
     const excludePoolIds = activeMembership ? [activeMembership.poolId] : [];
 
 
@@ -62,11 +62,10 @@ export class PoolService {
 
   async registerForPool(poolId, userId, selfieUrl = null) {
     const user = await dbHelper.findUserById(userId);
-
-    if (!user.gender) {
+    // console.log(user.isProfileComplete);
+    if (!user.isProfileComplete) {
       throw new PoolError('Update your profile to register for a pool', 400);
     }
-    if (!pool) throw new PoolError('Pool not found.', 400);
     const pool = await poolHelper.findPoolById(poolId);
     if (!pool) throw new PoolError('Pool not found.', 400);
     if (pool.status === 'completed') {

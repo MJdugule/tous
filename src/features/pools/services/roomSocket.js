@@ -25,7 +25,7 @@ export const registerRoomHandlers = (io, socket) => {
         socket.id,
         rawPayload.selfieUrl
       );
-      console.log("estatsed")
+      console.log("user")
       
 
       const roomChannel = `room:${room._id}`;
@@ -59,7 +59,7 @@ export const registerRoomHandlers = (io, socket) => {
         });
       }
     } catch (err) {
-      socket.emit('room:error', { message: err.message || 'Unable to join room' });
+      socket.emit('room:error', { message: err.message || 'Unable to join room', statusCode: err.statusCode });
     }
   });
 
