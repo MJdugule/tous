@@ -1,14 +1,16 @@
 import { PoolError } from '../utilities/errors/poolError.js';
 import * as poolHelper  from '../utilities/helpers/poolHelper.js';
 import * as roomHelper from '../utilities/helpers/roomHelper.js';
+import Room from '../models/room.model.js';
 // const { toPoolListItemDto, toUserRoomDto } = require('../dto/pool.dto');
 // const AppError = require('../utilities/errors/AppError');
 
 
 export class RoomService {
  async joinWaitingRoom (poolId, user, socketId, selfieUrl) {
-    console.log(!user || !user.isProfileComplete)
-  if (!user) {
+    // console.log(poolId)
+    
+  if (!user || !user.isProfileComplete) {
     throw new PoolError('Complete your profile to be able to join a pool.', 400);
   }
   console.log([!user.isProfileComplete, "youiuiuy"])
@@ -24,13 +26,13 @@ export class RoomService {
 
   async assignUserToRoom  ({ poolId, userId, gender, socketId, selfieUrl }) {
   const pool = await poolHelper.findPoolById(poolId);
-  if (!pool) throw new PoolError('Pool not found.', 402);
-  if (pool.status !== 'active') {
-    throw new PoolError('This pool is not active yet.', 400);
-  }
+  if (!pool) throw new PoolError('Pool not found.');
+//   if (pool.status !== 'active') {
+//     throw new PoolError('This pool is not active yet.', 400);
+//   }
 
   // 1. Check or save one-time selfie verification for this pool
-  let verification = await poolHelper.findVerifiedRoomForUserInPool({ poolId, userId });
+  let verification = await poolHelper.findVerifiedRoomForUserInPool( poolId, userId );
   if (!verification) {
     if (!selfieUrl) {
       throw new AppError('A current selfie is required before joining this pool.', 403);

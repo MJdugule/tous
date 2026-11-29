@@ -62,7 +62,7 @@ io.use(async (socket, next) => {
   try {
     const secret = process.env.JWT_ACCESS_SECRET;
     if (!secret || Buffer.byteLength(secret) < 32) {
-      throw new Error('JWT_ACCESS_SECRET must be configured with at least 32 bytes.');
+      throw new Error('JWT must be configured with at least 32 bytes.');
     }
 
     const claims = jwt.verify(token, secret, {
@@ -75,9 +75,9 @@ io.use(async (socket, next) => {
       return next(new Error('Authentication error: Invalid access token'));
     }
 
-    const user = await User.findById(claims.userId).select('_id fullName email gender role isVerified');
+    const user = await User.findById(claims.userId).select('_id fullName email gender role isVerified isProfileComplete');
 
-    if (!user || !user.isVerified) {
+    if (!user) {
       return next(new Error('Authentication error: User not found'));
     }
 

@@ -15,7 +15,7 @@ export const registerRoomHandlers = (io, socket) => {
     //   if (error) {
     //     return socket.emit('room:error', { message: error.details[0].message });
     //   }
-    //   console.log("estatse")
+    //   console.log(user)
 
     //   const { poolId, selfieUrl } = value;
     console.log(rawPayload.poolId);
