@@ -10,7 +10,7 @@ export class RoomService {
  async joinWaitingRoom (poolId, user, socketId, selfieUrl) {
     // console.log(poolId)
     
-  if (!user || !user.isProfileComplete) {
+  if (!user || !user.gender) {
     throw new PoolError('Complete your profile to be able to join a pool.', 400);
   }
   console.log([!user.isProfileComplete, "youiuiuy"])
@@ -33,19 +33,24 @@ export class RoomService {
 
   // 1. Check or save one-time selfie verification for this pool
   let verification = await poolHelper.findVerifiedRoomForUserInPool( poolId, userId );
+  console.log(userId);
   if (!verification) {
-    if (!selfieUrl) {
-      throw new PoolError('A current selfie is required before joining this pool.', 403);
-    }
+    throw new PoolError('You didnt register for this Pool', 400);
+  } else
+  if (verification) {
+    // if (!selfieUrl) {
+    //   throw new PoolError('A current selfie is required before joining this pool.', 403);
+    // }
     if (pool.isPaid) {
       throw new PoolError('Payment is required before joining this paid pool.', 402);
     }
-    verification = await poolHelper.createPoolVerification({
-      poolId,
-      userId,
-      selfieUrl,
-      hasPaid: !pool.isPaid,
-    });
+    // throw new PoolError('You didnt register for this Pool', 400);
+    // verification = await poolHelper.createPoolVerification({
+    //   poolId,
+    //   userId,
+    //   selfieUrl,
+    //   hasPaid: !pool.isPaid,
+    // });
   } else if (pool.isPaid && !verification.hasPaid) {
     throw new PoolError('Please complete payment for this pool first.', 402);
   }
@@ -59,9 +64,9 @@ export class RoomService {
     ) {
       existingMember.socketId = socketId;
       await existingMember.save();
-      return { room: existingMember.roomId, reconnectedToStarted: true };
+      return { room: existingMember, reconnectedToStarted: true };
     }
-    throw new PoolError('You are already waiting in a room.', 409);
+    return { room: existingMember, reconnectedToStarted: true, join: true };
   }
 
   const genderField = gender === 'male' ? 'maleCount' : 'femaleCount';

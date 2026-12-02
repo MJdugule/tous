@@ -177,18 +177,4 @@ export class PoolService {
       })
     );
   };
-
-  async joinWaitingRoom(poolId, user, socketId, selfieUrl) {
-    if (!user || !user.gender) {
-      throw new PoolError('User gender is required to join a room.', 400);
-    }
-
-    return poolHelper.assignUserToRoom({
-      poolId,
-      userId: user._id || user.id,
-      gender: user.gender, // Taken directly from the user object
-      socketId,
-      selfieUrl,
-    });
-  }
 };

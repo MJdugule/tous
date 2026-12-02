@@ -73,7 +73,7 @@ export const findRoomsByUser = async (userId) =>
     .sort({ createdAt: -1 });
 
 export const findVerifiedRoomForUserInPool = async (poolId, userId) =>
-  PoolVerification.findOne({ poolId, userId });
+  PoolVerification.findOne({ userId });
 
 export const findPoolAndUpdate = async (poolId, userId, data) =>
   PoolVerification.findOneAndUpdate({ poolId, userId },
