@@ -35,10 +35,10 @@ export class RoomService {
   let verification = await poolHelper.findVerifiedRoomForUserInPool( poolId, userId );
   if (!verification) {
     if (!selfieUrl) {
-      throw new AppError('A current selfie is required before joining this pool.', 403);
+      throw new PoolError('A current selfie is required before joining this pool.', 403);
     }
     if (pool.isPaid) {
-      throw new AppError('Payment is required before joining this paid pool.', 402);
+      throw new PoolError('Payment is required before joining this paid pool.', 402);
     }
     verification = await poolHelper.createPoolVerification({
       poolId,
@@ -47,7 +47,7 @@ export class RoomService {
       hasPaid: !pool.isPaid,
     });
   } else if (pool.isPaid && !verification.hasPaid) {
-    throw new AppError('Please complete payment for this pool first.', 402);
+    throw new PoolError('Please complete payment for this pool first.', 402);
   }
 
   // 2. Check if user is already in a room
@@ -61,7 +61,7 @@ export class RoomService {
       await existingMember.save();
       return { room: existingMember.roomId, reconnectedToStarted: true };
     }
-    throw new AppError('You are already waiting in a room.', 409);
+    throw new PoolError('You are already waiting in a room.', 409);
   }
 
   const genderField = gender === 'male' ? 'maleCount' : 'femaleCount';
@@ -82,7 +82,7 @@ export class RoomService {
   if (!room) {
     const anyOpenRoom = await Room.findOne({ poolId, status: 'open' });
     if (anyOpenRoom) {
-      throw new AppError(
+      throw new PoolError(
         `Room #${anyOpenRoom.roomNumber} already has 5 ${gender}s. Waiting for opposite gender slots to fill.`
       );
     }
