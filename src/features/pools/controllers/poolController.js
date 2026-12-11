@@ -49,12 +49,12 @@ export class PoolController {
     try {
       const userId = req.user._id || req.user.id;
       const { poolId } = req.params;
-      const { selfieUrl } = req.body; // Optional at 8am; can also be sent later
-
-      const registration = await poolService.registerForPool(poolId, userId, selfieUrl);
+      const registration = await poolService.registerForPool(poolId, userId);
       res.status(200).json({
         success: true,
-        message: 'Successfully registered for pool',
+        message: registration.requiresPayment
+          ? 'Payment is required to complete registration'
+          : 'Successfully registered for pool',
         data: registration,
       });
     } catch (error) {

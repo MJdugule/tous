@@ -1,148 +1,117 @@
-import { PoolError } from '../utilities/errors/poolError.js';
-import * as poolHelper  from '../utilities/helpers/poolHelper.js';
-import * as roomHelper from '../utilities/helpers/roomHelper.js';
 import Room from '../models/room.model.js';
-// const { toPoolListItemDto, toUserRoomDto } = require('../dto/pool.dto');
-// const AppError = require('../utilities/errors/AppError');
-
+import RoomMember from '../models/roomMember.model.js';
+import PoolVerification from '../models/poolVerification.model.js';
+import PoolSelfie from '../models/poolSelfie.model.js';
+import { PoolError } from '../utilities/errors/poolError.js';
+import {
+  currentRound, inPoolTransaction, reconcilePool, SELFIE_WINDOW_MS, waitingUpdate,
+} from './roomLifecycle.js';
 
 export class RoomService {
- async joinWaitingRoom (poolId, user, socketId, selfieUrl) {
-    // console.log(poolId)
-    
-  if (!user || !user.gender) {
-    throw new PoolError('Complete your profile to be able to join a pool.', 400);
-  }
-  console.log([!user.isProfileComplete, "youiuiuy"])
-
-  return this.assignUserToRoom({
-    poolId,
-    userId: user._id || user.id,
-    gender: user.gender, // Taken directly from the user object
-    socketId,
-    selfieUrl,
-  });
-};
-
-  async assignUserToRoom  ({ poolId, userId, gender, socketId, selfieUrl }) {
-  const pool = await poolHelper.findPoolById(poolId);
-  if (!pool) throw new PoolError('Pool not found.');
-//   if (pool.status !== 'active') {
-//     throw new PoolError('This pool is not active yet.', 400);
-//   }
-
-  // 1. Check or save one-time selfie verification for this pool
-  let verification = await poolHelper.findVerifiedRoomForUserInPool( poolId, userId );
-  console.log(userId);
-  if (!verification) {
-    throw new PoolError('You didnt register for this Pool', 400);
-  } else
-  if (verification) {
-    // if (!selfieUrl) {
-    //   throw new PoolError('A current selfie is required before joining this pool.', 403);
-    // }
-    if (pool.isPaid) {
-      throw new PoolError('Payment is required before joining this paid pool.', 402);
-    }
-    // throw new PoolError('You didnt register for this Pool', 400);
-    // verification = await poolHelper.createPoolVerification({
-    //   poolId,
-    //   userId,
-    //   selfieUrl,
-    //   hasPaid: !pool.isPaid,
-    // });
-  } else if (pool.isPaid && !verification.hasPaid) {
-    throw new PoolError('Please complete payment for this pool first.', 402);
-  }
-
-  // 2. Check if user is already in a room
-  const existingMember = await roomHelper.findRoomMemberById(userId );
-  if (existingMember && existingMember.roomId) {
-    if (
-      existingMember.roomId.status === 'started' &&
-      existingMember.poolId.toString() === poolId.toString()
-    ) {
-      existingMember.socketId = socketId;
-      await existingMember.save();
-      return { room: existingMember, reconnectedToStarted: true };
-    }
-    return { room: existingMember, reconnectedToStarted: true, join: true };
-  }
-
-  const genderField = gender === 'male' ? 'maleCount' : 'femaleCount';
-  const genderInc = gender === 'male' ? { maleCount: 1 } : { femaleCount: 1 };
-
-  // 3. Atomically claim a seat in an existing 'open' room where gender count < 5
-  let room = await Room.findOneAndUpdate(
-    {
-      poolId,
-      status: 'open',
-      [genderField]: { $lt: 5 },
-    },
-    { $inc: genderInc },
-    { new: true, sort: { roomNumber: 1 } }
-  );
-
-  // 4. If no open room had space for this gender:
-  if (!room) {
-    const anyOpenRoom = await Room.findOne({ poolId, status: 'open' });
-    if (anyOpenRoom) {
-      throw new PoolError(
-        `Room #${anyOpenRoom.roomNumber} already has 5 ${gender}s. Waiting for opposite gender slots to fill.`
-      );
+  async joinWaitingRoom(poolId, user, socketId) {
+    if (!user || !['male', 'female'].includes(user.gender)) {
+      throw new PoolError('Complete your profile to join a pool.', 400);
     }
 
-    // No open rooms exist -> create the next numbered room with this user as the 1st member
-    const lastRoom = await Room.findOne({ poolId }).sort({ roomNumber: -1 });
-    const nextRoomNumber = (lastRoom?.roomNumber || 0) + 1;
-
-    try {
-      room = await Room.create({
-        poolId,
-        roomNumber: nextRoomNumber,
-        maleCount: gender === 'male' ? 1 : 0,
-        femaleCount: gender === 'female' ? 1 : 0,
-        status: 'open',
-      });
-    } catch (err) {
-      // Handle rare concurrent creation collision (duplicate key error 11000) by retrying claim
-      if (err.code === 11000) {
-        room = await Room.findOneAndUpdate(
-          { poolId, status: 'open', [genderField]: { $lt: 5 } },
-          { $inc: genderInc },
-          { new: true, sort: { roomNumber: 1 } }
-        );
+    return inPoolTransaction(poolId, async (pool, session) => {
+      const now = new Date();
+      const events = [];
+      await reconcilePool(pool, session, now, events);
+      if (pool.status === 'completed') {
+        return { events, error: new PoolError('This pool has ended.', 400) };
       }
-      if (!room) throw err;
-    }
-  }
 
-  // 5. Record active live WebSocket membership
-  try {
-    await roomHelper.createRoomMember({
-      roomId: room._id,
-      poolId,
-      userId,
-      socketId,
-      userGender: gender,
+      const userId = user._id || user.id;
+      const registration = await PoolVerification.findOne({
+        poolId: pool._id, userId, paymentStatus: { $in: ['free', 'paid'] },
+      }).session(session);
+      if (!registration || (pool.isPaid && registration.paymentStatus !== 'paid')) {
+        return { events, error: new PoolError('A confirmed registration is required.', 403) };
+      }
+
+      const existing = await RoomMember.findOne({ userId }).populate('roomId').session(session);
+      if (existing && String(existing.poolId) !== String(pool._id)) {
+        return { events, error: new PoolError('You are already in another room.', 409) };
+      }
+      if (existing?.roomId?.status === 'started') {
+        existing.socketId = socketId;
+        existing.connected = true;
+        await existing.save({ session });
+        return { room: existing.roomId, reconnectedToStarted: true,
+          round: currentRound(existing.roomId, userId, now), events };
+      }
+
+      const selfieOpensAt = new Date(pool.startsAt.getTime() - SELFIE_WINDOW_MS);
+      if (now >= selfieOpensAt) {
+        const selfie = await PoolSelfie.findOne({
+          poolId: pool._id, userId, submittedAt: { $gte: selfieOpensAt, $lte: now },
+        }).session(session);
+        if (!selfie) {
+          return { events, error: new PoolError('Submit a current selfie before joining.', 403) };
+        }
+      }
+
+      if (existing?.roomId?.status === 'open') {
+        existing.socketId = socketId;
+        existing.connected = true;
+        await existing.save({ session });
+        return { room: existing.roomId, reconnectedToStarted: false, events };
+      }
+      if (existing) {
+        return { events, error: new PoolError('Your previous room membership is invalid.', 409) };
+      }
+
+      const genderField = user.gender === 'male' ? 'maleCount' : 'femaleCount';
+      let room = await Room.findOne({
+        poolId: pool._id, status: 'open', [genderField]: { $lt: 5 },
+      }).sort({ roomNumber: 1 }).session(session);
+      if (!room) {
+        const lastRoom = await Room.findOne({ poolId: pool._id })
+          .sort({ roomNumber: -1 }).session(session);
+        [room] = await Room.create([{
+          poolId: pool._id, roomNumber: (lastRoom?.roomNumber || 0) + 1,
+        }], { session });
+      }
+      room[genderField] += 1;
+      await room.save({ session });
+      await RoomMember.create([{
+        poolId: pool._id, roomId: room._id, userId, socketId, userGender: user.gender,
+      }], { session });
+      events.push({ target: 'room', id: room._id, name: 'room:waiting_update',
+        payload: waitingUpdate(room) });
+      await reconcilePool(pool, session, now, events);
+      room = await Room.findById(room._id).session(session);
+      return { room, reconnectedToStarted: false,
+        round: room.status === 'started' ? currentRound(room, userId, now) : null, events };
     });
-  } catch (err) {
-    // Rollback seat increment if member creation fails
-    await roomHelper.findByIdAndUpdate(room._id, {
-      $inc: gender === 'male' ? { maleCount: -1 } : { femaleCount: -1 },
+  }
+
+  async handleDisconnect(user, socketId) {
+    const userId = user?._id || user?.id;
+    if (!userId) throw new PoolError('User not found.', 400);
+    const membership = await RoomMember.findOne({ userId, socketId });
+    if (!membership) return { room: null, events: [] };
+    return inPoolTransaction(membership.poolId, async (pool, session) => {
+      const events = [];
+      const member = await RoomMember.findOne({ userId, socketId }).session(session);
+      if (!member) {
+        await reconcilePool(pool, session, new Date(), events);
+        return { room: null, events };
+      }
+      const room = await Room.findById(member.roomId).session(session);
+      if (room?.status === 'started') {
+        member.connected = false;
+        await member.save({ session });
+      } else if (room?.status === 'open') {
+        await RoomMember.deleteOne({ _id: member._id }).session(session);
+        const field = member.userGender === 'male' ? 'maleCount' : 'femaleCount';
+        room[field] -= 1;
+        await room.save({ session });
+        events.push({ target: 'room', id: room._id, name: 'room:waiting_update',
+          payload: waitingUpdate(room) });
+      }
+      await reconcilePool(pool, session, new Date(), events);
+      return { room, events };
     });
-    throw err;
   }
-
-  // 6. If room just hit 5 males + 5 females, flip status to 'started'
-  if (room.maleCount === 5 && room.femaleCount === 5 && room.status === 'open') {
-    room = await roomHelper.findOneAndUpdate(
-      { _id: room._id, status: 'open' },
-      { $set: { status: 'started' } },
-      { new: true }
-    );
-  }
-
-  return { room, reconnectedToStarted: false };
-};
 }

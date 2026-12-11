@@ -1,124 +1,57 @@
-import { PoolService } from '../services/poolService.js';
-import { RoomService } from '../services/roomService.js';
-import { validateSocketJoinRoomSchema } from '../utilities/validators/poolValidators.js';
+import { RoomService } from './roomService.js';
+import { emitLifecycleEvents, waitingUpdate } from './roomLifecycle.js';
+import { PoolError } from '../utilities/errors/poolError.js';
 
 const roomService = new RoomService();
 
 export const registerRoomHandlers = (io, socket) => {
-  // Assumes your Socket.io auth middleware attached `socket.data.user`
   const user = socket.data.user;
+  socket.join(`user:${user._id}`);
 
-  socket.on('room:join', async (rawPayload) => {
-    
+  socket.on('room:join', async (payload) => {
     try {
-    //   const { error, value } = validateSocketJoinRoomSchema(rawPayload);
-    //   if (error) {
-    //     return socket.emit('room:error', { message: error.details[0].message });
-    //   }
-    //   console.log(user)
-
-    //   const { poolId, selfieUrl } = value;
-    console.log(rawPayload.poolId);
-      const { room, reconnectedToStarted, join, pool } = await roomService.joinWaitingRoom(
-        rawPayload.poolId,
-        user,
-        socket.id,
-        rawPayload.selfieUrl
-      );
-      console.log("user")
-      
-
-      const roomChannel = `room:${room.roomId._id}`;
-      await socket.join(roomChannel);
-
-      if(join){
-        // socket.emit('room:joined', {
-        //   room: room,
-        //   roomNumber: room.roomNumber,
-        //   pool: pool
-        // });
-        
-        return await io.to(roomChannel).emit('room:waiting_update', {
-        roomId: room.roomId._id,
-        room: room.roomId,
-        roomNumber: room.roomId.roomNumber,
-        status: room.roomId.status,
-        maleCount: room.roomId.maleCount,
-        femaleCount: room.roomId.femaleCount,
-        totalUsers: room.roomId.maleCount + room.roomId.femaleCount,
+      if (!payload || typeof payload.poolId !== 'string') {
+        throw new PoolError('A pool ID is required.', 400);
+      }
+      const result = await roomService.joinWaitingRoom(payload.poolId, user, socket.id);
+      if (result.error) {
+        emitLifecycleEvents(io, result.events);
+        throw result.error;
+      }
+      for (const channel of socket.rooms) {
+        if (channel.startsWith('room:')) await socket.leave(channel);
+      }
+      await socket.join(`room:${result.room._id}`);
+      socket.emit('room:joined', {
+        ...waitingUpdate(result.room),
+        reconnectedToStarted: result.reconnectedToStarted,
+        round: result.round,
       });
-
-      }
-      console.log("estatse")
-    //   socket.emit('room:error', { message: 'Unable to join room' });
-      console.log("estatse")
-      if (reconnectedToStarted) {
-        return socket.emit('room:started', {
-          roomId: room.roomId._id,
-          roomNumber: room.roomId.roomNumber,
-        });
-      }
-
-      // Broadcast updated waiting room counts to everyone inside
-      io.to(roomChannel).emit('room:waiting_update', {
-        roomId: room.roomId._id,
-        roomNumber: room.roomId.roomNumber,
-        status: room.roomId.status,
-        maleCount: room.roomId.maleCount,
-        femaleCount: room.roomId.femaleCount,
-        totalUsers: room.roomId.maleCount + room.roomId.femaleCount,
+      emitLifecycleEvents(io, result.events);
+    } catch (error) {
+      if (!(error instanceof PoolError)) console.error('[Room] Join failed:', error);
+      socket.emit('room:error', {
+        message: error instanceof PoolError ? error.message : 'Unable to join room.',
+        statusCode: error instanceof PoolError ? error.statusCode : 500,
       });
-
-      // Trigger start of conversation once 5 males + 5 females are present
-      if (room.status === 'started') {
-        io.to(roomChannel).emit('room:started', {
-          roomId: room.roomId._id,
-          roomNumber: room.roomNumber,
-          message: 'Room is full (5 males & 5 females). Starting conversation now!',
-        });
-      }
-    } catch (err) {
-      socket.emit('room:error', { message: err.message || 'Unable to join room', statusCode: err.statusCode });
     }
   });
 
-  const onLeaveOrDisconnect = async () => {
+  const onLeaveOrDisconnect = async (isDisconnect) => {
     try {
-      const updatedRoom = await RoomService.handleDisconnect(socket.id);
-      if (updatedRoom) {
-        io.to(`room:${updatedRoom._id}`).emit('room:waiting_update', {
-          roomId: updatedRoom._id,
-          roomNumber: updatedRoom.roomNumber,
-          status: updatedRoom.status,
-          maleCount: updatedRoom.maleCount,
-          femaleCount: updatedRoom.femaleCount,
-          totalUsers: updatedRoom.maleCount + updatedRoom.femaleCount,
-        });
+      const result = await roomService.handleDisconnect(user, socket.id);
+      emitLifecycleEvents(io, result.events);
+      for (const channel of socket.rooms) {
+        if (channel.startsWith('room:')) await socket.leave(channel);
       }
-    } catch (err) {
-      console.error('Error handling room disconnect:', err);
+    } catch (error) {
+      console.error('[Room] Leave or disconnect failed:', error);
+      if (!isDisconnect) {
+        socket.emit('room:error', { message: 'Unable to leave room.', statusCode: 500 });
+      }
     }
   };
 
-//   socket.on('connected', async () => {
-//     try {
-//       const updatedRoom = await PoolService.handleDisconnect(socket.id);
-//       if (updatedRoom) {
-//         io.to(`room:${updatedRoom._id}`).emit('room:waiting_update', {
-//           roomId: updatedRoom._id,
-//           roomNumber: updatedRoom.roomNumber,
-//           status: updatedRoom.status,
-//           maleCount: updatedRoom.maleCount,
-//           femaleCount: updatedRoom.femaleCount,
-//           totalUsers: updatedRoom.maleCount + updatedRoom.femaleCount,
-//         });
-//       }
-//     } catch (err) {
-//       console.error('Error handling room disconnect:', err);
-//     }
-//   });
-  socket.on('room:leave', onLeaveOrDisconnect);
-  socket.on('disconnect', onLeaveOrDisconnect);
-  
+  socket.on('room:leave', () => onLeaveOrDisconnect(false));
+  socket.on('disconnect', () => onLeaveOrDisconnect(true));
 };
-

@@ -9,10 +9,15 @@ import swaggerUi from 'swagger-ui-express';
 import authRoutes from './features/auth/routes/authRoutes.js';
 import profileRoutes from './features/profile/routes/profileRoutes.js';
 import poolRoutes from './features/pools/routes/poolRoutes.js';
+import turnRoutes from './features/pools/routes/turnRoutes.js';
+import matchRoutes from './features/pools/routes/matchRoutes.js';
+import selfieRoutes from './features/pools/routes/selfieRoutes.js';
+import pushRoutes from './features/pools/routes/pushRoutes.js';
 import User from './features/auth/models/user.model.js';
 import { swaggerSpec } from './docs/swagger.js';
 import { Server } from 'socket.io';
 import { registerRoomHandlers } from './features/pools/services/roomSocket.js';
+import { registerCallHandlers } from './features/pools/services/callSocket.js';
 import { startPoolScheduler } from './utilities/helpers/cronWorker.js';
 
 const app = express();
@@ -29,6 +34,10 @@ app.use(express.json({
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 app.use('/api/auth', authRoutes);
 app.use('/api/profile', profileRoutes);
+app.use('/api/pools', turnRoutes);
+app.use('/api/pools', matchRoutes);
+app.use('/api/pools', selfieRoutes);
+app.use('/api/pools', pushRoutes);
 app.use('/api/pools', poolRoutes);
 
 app.get('/', (req, res) => {
@@ -43,6 +52,7 @@ const io = new Server(server, {
     methods: ['GET', 'POST'],
   },
 });
+app.set('io', io);
 
 io.use(async (socket, next) => {
   const authToken = socket.handshake.auth?.token;
@@ -100,14 +110,24 @@ io.on('connection', (socket) => {
   //     });
   console.log(`🔌 User connected: ${socket.data.user._id} (${socket.id})`);
   registerRoomHandlers(io, socket);
+  registerCallHandlers(io, socket);
 });
 
 async function start() {
   try {
     await mongoose.connect(MONGO_URI);
-    console.log(`🗄️  Connected to MongoDB: ${MONGO_URI}`);
+    console.log('🗄️  Connected to MongoDB');
 
-    startPoolScheduler(io, 30 * 1000);
+    const topology = await mongoose.connection.db.admin().command({ hello: 1 });
+    if (!topology.setName && topology.msg !== 'isdbgrid') {
+      throw new Error('Pool transactions require MongoDB running as a replica set or sharded cluster.');
+    }
+    await Promise.all([
+      'Pool', 'Room', 'RoomMember', 'PoolVerification', 'PoolSelfie',
+      'RoomLike', 'RoomMatch', 'PushDevice', 'NotificationOutbox',
+    ].map((name) => mongoose.model(name).createIndexes()));
+
+    startPoolScheduler(io);
 
     server.listen(PORT, () => {
       console.log(`Server is running on http://localhost:${PORT}`);

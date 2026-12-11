@@ -10,30 +10,18 @@ const ROOM_LOCK_LIFETIME_MS = 30_000;
 
 export const createPool = async (data) => Pool.create(data);
 
-const upsertPoolSelfie = async (poolId, userId, selfieUrl) => {
-  return PoolVerification.findOneAndUpdate(
-    { poolId, userId },
-    { $set: { selfieUrl } },
-    { upsert: true, new: true }
-  );
-};
-
 export const populatePoolOwner = async (pool) =>
   pool.populate('ownerId', 'fullName');
 
-export const findPoolById = async (id) => {
-  const query = await Pool.findById(id);
-  console.log(query);
-  return query;
-};
+export const findPoolById = async (id) => Pool.findById(id);
 
 export const fetchAvailablePools = async (excludePoolIds) => {
   return await Pool.find({
-    id: { $nin: excludePoolIds },
+    _id: { $nin: excludePoolIds },
     status: { $in: ['upcoming', 'active'] },
   })
     .populate('ownerId', 'name avatarUrl')
-    .sort({ scheduledAt: 1 });
+    .sort({ startsAt: 1 });
 };
 
 export const findPools = async (filter) =>
@@ -72,15 +60,34 @@ export const findRoomsByUser = async (userId) =>
     .populate('members.userId', 'fullName gender')
     .sort({ createdAt: -1 });
 
-export const findVerifiedRoomForUserInPool = async (poolId, userId) =>
-  PoolVerification.findOne({ userId });
+export const findVerifiedRoomForUserInPool = async (poolId, userId, session) =>
+  PoolVerification.findOne({ poolId, userId }, null, session ? { session } : {});
 
-export const findPoolAndUpdate = async (poolId, userId, data) =>
+export const findPoolAndUpdate = async (poolId, userId, data, session) =>
   PoolVerification.findOneAndUpdate({ poolId, userId },
       {
         $set: data
       },
-      { upsert: true, new: true });
+      { upsert: true, new: true, ...(session ? { session } : {}) });
+
+export const findOrCreatePendingRegistration = async (poolId, userId, reference, session) => {
+  const update = {
+    $setOnInsert: { paymentStatus: 'pending', paymentReference: reference },
+  };
+
+  try {
+    return await PoolVerification.findOneAndUpdate(
+      { poolId, userId, paymentStatus: 'pending' },
+      update,
+      { upsert: true, new: true, setDefaultsOnInsert: true, ...(session ? { session } : {}) }
+    );
+  } catch (error) {
+    if (error.code !== 11000 || session) throw error;
+    const existing = await PoolVerification.findOne({ poolId, userId });
+    if (!existing) throw error;
+    return existing;
+  }
+};
 
 export const createPoolVerification = async (data) => PoolVerification.create(data);
 

@@ -20,6 +20,8 @@ const poolSchema = new mongoose.Schema(
       default: 'upcoming',
       index: true,
     },
+    lifecycleRevision: { type: Number, default: 0 },
+    selfieCheckpointAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

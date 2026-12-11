@@ -1,69 +1,52 @@
 import Pool from '../../features/pools/models/pool.model.js';
+import { SELFIE_WINDOW_MS, syncOnePool } from '../../features/pools/services/roomLifecycle.js';
+import { deliverPendingNotifications } from '../../features/pools/services/pushService.js';
 
-// How long a pool stays 'active' after startsAt before auto-completing (e.g., 2 hours)
-const POOL_DURATION_MS = 2 * 60 * 60 * 1000;
+export const syncPoolStatuses = async (io = null, now = new Date()) => {
+  const pools = await Pool.find({
+    $or: [
+      { status: 'active' },
+      { status: 'upcoming', startsAt: { $lte: new Date(now.getTime() + SELFIE_WINDOW_MS) } },
+    ],
+  }).select('_id').lean();
 
-export const syncPoolStatuses = async (io = null) => {
-  try {
-    const now = new Date();
-    const expiryThreshold = new Date(now.getTime() - POOL_DURATION_MS);
-
-    // 1. Find upcoming pools whose start time has arrived
-    const poolsToActivate = await Pool.find({
-      status: 'upcoming',
-      startsAt: { $lte: now },
-    }).select('_id title');
-
-    if (poolsToActivate.length > 0) {
-      const ids = poolsToActivate.map((p) => p._id);
-
-      await Pool.updateMany(
-        { _id: { $in: ids } },
-        { $set: { status: 'active' } }
-      );
-
-      // Optional: Notify connected clients in real time that these pools are now live
-      if (io) {
-        poolsToActivate.forEach((pool) => {
-          io.emit('pool:activated', {
-            poolId: pool._id,
-            title: pool.title,
-            status: 'active',
-          });
-        });
-      }
-
-      console.log(`✅ Activated ${poolsToActivate.length} pool(s)`);
+  for (const pool of pools) {
+    try {
+      await syncOnePool(pool._id, io, now);
+    } catch (error) {
+      console.error(`[Pool Scheduler] Failed to update pool ${pool._id}:`, error);
     }
-
-    // 2. Flip active pools past their duration to 'completed'
-    // (If your Pool model has an `endsAt` field, replace `startsAt: { $lte: expiryThreshold }` with `endsAt: { $lte: now }`)
-    const completedRes = await Pool.updateMany(
-      {
-        status: 'active',
-        startsAt: { $lte: expiryThreshold },
-      },
-      {
-        $set: { status: 'completed' },
-      }
-    );
-
-    if (completedRes.modifiedCount > 0) {
-      console.log(`🏁 Completed ${completedRes.modifiedCount} expired pool(s)`);
-    }
-  } catch (error) {
-    console.error('❌ Pool status scheduler error:', error.message);
   }
 };
 
-export const startPoolScheduler = (io, intervalMs = 30 * 1000) => {
-  // Run immediately once on server startup so stale pools update right away
-  syncPoolStatuses(io);
-
-  // Then run every 30 seconds
-  const timer = setInterval(() => syncPoolStatuses(io), intervalMs);
-
-  // Allow Node.js to exit cleanly if shutting down
+export const startPoolScheduler = (io, intervalMs = 5_000) => {
+  let running = false;
+  let sending = false;
+  const sendNotifications = async () => {
+    if (sending) return;
+    sending = true;
+    try {
+      await deliverPendingNotifications();
+    } catch (error) {
+      console.error('[Push] Failed to process notification queue:', error);
+    } finally {
+      sending = false;
+    }
+  };
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await syncPoolStatuses(io);
+      void sendNotifications();
+    } catch (error) {
+      console.error('[Pool Scheduler] Failed to scan pools:', error);
+    } finally {
+      running = false;
+    }
+  };
+  void tick();
+  const timer = setInterval(tick, intervalMs);
   timer.unref();
   return timer;
 };

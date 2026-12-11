@@ -25,6 +25,7 @@ const roomMemberSchema = new mongoose.Schema(
             required: true,
             unique: true, // Used to auto-remove user on WebSocket disconnect
         },
+        connected: { type: Boolean, default: true },
         userGender: {
             type: String,
             enum: ['male', 'female'],

@@ -12,9 +12,21 @@ const roomSchema = new mongoose.Schema(
     femaleCount: { type: Number, default: 0, min: 0, max: 5 },
     status: {
       type: String,
-      enum: ['open', 'started'],
+      enum: ['open', 'started', 'completed', 'closed'],
       default: 'open',
     },
+    startedAt: { type: Date, default: null },
+    lastAnnouncedRound: { type: Number, default: 0 },
+    rounds: [{
+      _id: false,
+      startsAt: { type: Date, required: true },
+      endsAt: { type: Date, required: true },
+      pairs: [{
+        _id: false,
+        maleId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+        femaleId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+      }],
+    }],
   },
   { timestamps: true }
 );

@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "nodemon --watch src --ext js --exec node src/app.js",
     "start": "node src/app.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test"
   },
   "keywords": [],
   "author": "",
@@ -17,11 +17,13 @@
     "cors": "^2.8.6",
     "dotenv": "^18.0.4",
     "express": "^5.3.0",
+    "firebase-admin": "^13.6.0",
     "joi": "^18.3.2",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.10.2",
     "nodemailer": "^7.0.9",
     "open": "^11.0.4",
+    "sharp": "^0.35.6",
     "socket.io": "^4.8.4",
     "swagger-ui-express": "^5.0.1"
   },

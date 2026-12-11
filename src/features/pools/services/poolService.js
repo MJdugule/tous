@@ -1,17 +1,24 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import mongoose from 'mongoose';
 import { PoolError } from '../utilities/errors/poolError.js';
 import * as roomHelper from '../utilities/helpers/roomHelper.js';
 import PoolVerification from '../models/poolVerification.model.js';
+import PoolSelfie from '../models/poolSelfie.model.js';
 import RoomMember from '../models/roomMember.model.js';
-// import poolHelper from '../utilities/helpers/poolHelper.js';
+import Room from '../models/room.model.js';
 import * as poolHelper from '../utilities/helpers/poolHelper.js';
-// import * as poolHelper from '../utilities/helpers/poolHelper.js';
 import * as dbHelper from '../../auth/utilities/helpers/authHelper.js';
-// import * as poolHelper from '../utilities/helpers/poolHelper.js';
+import { inPoolTransaction, SELFIE_WINDOW_MS } from './roomLifecycle.js';
 
-const ROOM_SIZE = 10;
-const GENDER_ROOM_CAPACITY = 5;
+async function hasCurrentSelfie(pool, userId) {
+  if (!pool.startsAt) return false;
+  const startsAt = new Date(pool.startsAt).getTime();
+  if (!Number.isFinite(startsAt)) return false;
+  const now = new Date();
+  return Boolean(await PoolSelfie.exists({
+    poolId: pool._id ?? pool.id,
+    userId,
+    submittedAt: { $gte: new Date(startsAt - SELFIE_WINDOW_MS), $lte: now },
+  }));
+}
 
 /** @typedef {import('../dtos/pool.dto.js').CreatePoolDTO} CreatePoolDTO */
 
@@ -28,7 +35,7 @@ export class PoolService {
     const pool = await poolHelper.createPool({
       ...payload,
       price: payload.isPaid ? payload.price : 0,
-      status: new Date(payload.scheduledAt) <= new Date() ? 'active' : 'upcoming',
+      status: new Date(payload.startsAt) <= new Date() ? 'active' : 'upcoming',
       ownerId
     });
 
@@ -37,87 +44,84 @@ export class PoolService {
   }
 
   async getAvailablePools(userId) {
-    const activeMembership = await poolHelper.findVerifiedRoomForUserInPool(userId);
+    const activeMembership = await RoomMember.findOne({ userId });
     const excludePoolIds = activeMembership ? [activeMembership.poolId] : [];
 
 
     const pools = await poolHelper.fetchAvailablePools(excludePoolIds);
     return Promise.all(
       pools.map(async (pool) => {
-        const [openRoom, totalUsersInPool, verification] = await Promise.all([
+        const [openRoom, totalUsersInPool, hasVerifiedSelfie] = await Promise.all([
           roomHelper.getRoomByPoolId({ poolId: pool.id, status: 'open' }),
           roomHelper.getRoomMemberLengthByID(pool.id),
-          poolHelper.findVerifiedRoomForUserInPool(pool.id, userId),
+          hasCurrentSelfie(pool, userId),
         ]);
 
         return {
           pool,
           openRoom,
           totalUsersInPool,
-          hasVerifiedSelfie: Boolean(verification),
+          hasVerifiedSelfie,
         };
       })
     );
   };
 
-  async registerForPool(poolId, userId, selfieUrl = null) {
+  async registerForPool(poolId, userId) {
     const user = await dbHelper.findUserById(userId);
     // console.log(user.isProfileComplete);
-    if (!user.isProfileComplete) {
+    if (!user?.isProfileComplete) {
       throw new PoolError('Update your profile to register for a pool', 400);
     }
-    const pool = await poolHelper.findPoolById(poolId);
-    if (!pool) throw new PoolError('Pool not found.', 400);
-    if (pool.status === 'completed') {
-      throw new PoolError('This pool has already ended.', 400);
-    }
+    return inPoolTransaction(poolId, async (pool, session) => {
+      if (pool.status === 'completed') {
+        throw new PoolError('This pool has already ended.', 400);
+      }
+      if (pool.startsAt && Date.now() >= pool.startsAt.getTime()) {
+        const now = new Date();
+        const activeRoom = await Room.exists({
+          poolId: pool._id, status: 'started', 'rounds.4.endsAt': { $gt: now },
+        }).session(session);
+        if (!activeRoom) {
+          const completedRoom = await Room.exists({
+            poolId: pool._id,
+            $or: [{ status: 'completed' }, { status: 'started', 'rounds.4.endsAt': { $lte: now } }],
+          }).session(session);
+          if (completedRoom || now.getTime() >= pool.startsAt.getTime() + SELFIE_WINDOW_MS) {
+            throw new PoolError('This pool has already ended.', 400);
+          }
+        }
+      }
 
-    // Check if user already has a confirmed registration
-    const existing = await poolHelper.findVerifiedRoomForUserInPool(poolId, userId);
-    if (existing && (existing.paymentStatus === 'free' || existing.paymentStatus === 'paid')) {
-      return {
-        requiresPayment: false,
-        verification: existing,
-      };
-    }
+      const existing = await poolHelper.findVerifiedRoomForUserInPool(poolId, userId, session);
+      if (existing && (existing.paymentStatus === 'free' || existing.paymentStatus === 'paid')) {
+        return { requiresPayment: false, verification: existing };
+      }
 
-    // CASE A: Free Pool -> Confirm immediately
-    if (!pool.isPaid) {
-      const verification = await poolHelper.findPoolAndUpdate(
-        poolId, userId, {
-        paymentStatus: 'free',
-        amountPaid: 0,
-        ...(selfieUrl ? { selfieUrl } : {}),
-      },
+      if (!pool.isPaid) {
+        await poolHelper.findPoolAndUpdate(
+          poolId, userId, { paymentStatus: 'free', amountPaid: 0 }, session,
+        );
+        return { requiresPayment: false };
+      }
+
+      const reference = `POOL_${poolId}_${userId}_${Date.now()}`;
+      const verification = await poolHelper.findOrCreatePendingRegistration(
+        poolId, userId, reference, session,
       );
 
+      if (verification.paymentStatus === 'free' || verification.paymentStatus === 'paid') {
+        return { requiresPayment: false, verification };
+      }
+
       return {
-        requiresPayment: false,
-        // verification,
+        requiresPayment: true,
+        paymentReference: verification.paymentReference,
+        amount: pool.price,
+        currency: pool.currency || 'NGN',
+        verification,
       };
-    }
-
-    // CASE B: Paid Pool -> Mark as 'pending' and return payment reference for checkout
-    const reference = `POOL_${poolId}_${userId}_${Date.now()}`;
-
-    const verification = await poolHelper.findPoolAndUpdate(
-      poolId, userId,
-      {
-        $set: {
-          paymentStatus: 'pending',
-          paymentReference: reference,
-          ...(selfieUrl ? { selfieUrl } : {}),
-        },
-      },
-    );
-
-    return {
-      requiresPayment: true,
-      paymentReference: reference,
-      amount: pool.price,
-      currency: pool.currency || 'NGN',
-      verification,
-    };
+    });
   };
 
   async fetchMyRegisteredPools(userId) {
@@ -127,7 +131,6 @@ export class PoolService {
     })
       .populate({
         path: 'poolId',
-        match: { status: { $in: ['upcoming', 'active'] } },
         populate: { path: 'ownerId', select: 'name avatarUrl' },
       })
       .sort({ createdAt: -1 });
@@ -137,20 +140,23 @@ export class PoolService {
     return Promise.all(
       activeRecords.map(async (ver) => {
         const pool = ver.poolId;
-        const [totalRegistered, activeMember] = await Promise.all([
+        const [totalRegistered, activeMember, hasVerifiedSelfie] = await Promise.all([
           PoolVerification.countDocuments({
             poolId: pool._id,
             paymentStatus: { $in: ['free', 'paid'] },
           }),
           RoomMember.findOne({ poolId: pool._id, userId }).populate('roomId'),
+          hasCurrentSelfie(pool, userId),
         ]);
 
         return {
           verificationId: ver._id,
           paymentStatus: ver.paymentStatus,
           registeredAt: ver.createdAt,
-          hasVerifiedSelfie: Boolean(ver.selfieUrl),
-          canEnterWaitingRoom: pool.status === 'active',
+          hasVerifiedSelfie,
+          canEnterWaitingRoom: pool.status !== 'completed' && Boolean(Date.now() < new Date(pool.startsAt).getTime() - SELFIE_WINDOW_MS
+            || hasVerifiedSelfie
+            || activeMember?.roomId?.status === 'started'),
           pool: {
             id: pool._id,
             title: pool.title,
