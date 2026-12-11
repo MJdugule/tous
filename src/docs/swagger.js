@@ -38,20 +38,66 @@ const jsonResponse = (description, schema) => ({
   }
 });
 
+const idParameter = (name) => ({
+  name, in: 'path', required: true,
+  schema: { type: 'string', pattern: '^[a-fA-F0-9]{24}$' },
+  description: `MongoDB ${name}.`
+});
+
 export const swaggerSpec = {
   openapi: '3.0.3',
   info: {
     title: 'Tous API',
     version: '1.0.0',
-    description: 'API documentation for authentication, profiles, pools, and room Socket.IO events.'
+    description: `HTTP API for authentication, profiles, pools, and calls.
+
+### Socket.IO
+Connect to the same origin with an access token in \`auth.token\` or the Authorization Bearer header. Emit \`room:join\` with \`{poolId}\` and listen for \`room:joined\`, \`room:waiting_update\`, and \`room:error\`. A waiting-room seat is released on leave or disconnect; a started-room member can reconnect by joining again.
+
+At 30 minutes before the pool starts, early waiting members are removed and must upload a selfie before rejoining. Rooms start after the pool starts once five men and five women have joined. Each room has five ten-minute rounds. Listen for \`call:round\`, fetch ICE servers, and use \`call:ready\`, \`call:offer\`, \`call:answer\`, and \`call:ice\` to signal the current partner. On reconnect, use the current round in \`room:joined\`; the timer does not restart.
+
+Pools close when the last active room finishes, or 30 minutes after the scheduled start if no room has started. Incomplete waiting rooms are closed. Registration and joining stop once the pool is completed.
+
+**Server events**
+
+| Event | Payload |
+| --- | --- |
+| \`room:joined\` | \`{roomId, roomNumber, status, maleCount, femaleCount, totalUsers, reconnectedToStarted, round?}\` |
+| \`room:waiting_update\` | \`{roomId, roomNumber, status, maleCount, femaleCount, totalUsers}\` |
+| \`room:started\` | \`{roomId, roomNumber, startsAt}\` |
+| \`room:selfie_required\`, \`room:closed\`, \`room:completed\` | \`{poolId, roomId}\` |
+| \`room:error\` | \`{message, statusCode}\` |
+| \`pool:activated\` | \`{poolId, title, status}\` |
+| \`pool:completed\` | \`{poolId, status}\` |
+| \`call:round\` | \`{roomId, round, startsAt, endsAt, partnerId, initiator}\` |
+| \`call:error\` | \`{code, message}\` |
+| \`match:created\` | \`{roomId, userIds}\` |
+
+**WebRTC signalling**: Emit \`call:ready\` with \`{roomId, round}\`; emit \`call:offer\` or \`call:answer\` with \`{roomId, round, body: {type, sdp}}\`; emit \`call:ice\` with \`{roomId, round, body: {candidate, sdpMid?, sdpMLineIndex?, usernameFragment?}}\`. The same event is relayed to the current partner with an added \`senderId\`. Round numbers are one-based; stale-round signals are rejected. The WebRTC audio stream itself does not go through Socket.IO.
+
+The FCM data payload contains \`event\` (\`pool:selfie_window\` or \`call:round\`), \`poolId\`, \`expiresAt\`, and, for rounds, \`roomId\` and \`round\` (all strings). Delivery requires Firebase and device configuration; native call screens are client-side work. Full Socket.IO schemas are also available in the \`x-socketio\` extension of this specification.`
   },
   servers: [{ url: `http://localhost:${process.env.PORT || 5000}` }],
   tags: [
     { name: 'Auth', description: 'Account authentication and verification' },
     { name: 'Profile', description: 'Authenticated user profile retrieval and updates' },
-    { name: 'Pools', description: 'Pool discovery, creation, and registration' }
+    { name: 'Pools', description: 'Pool discovery, creation, registration, and selfies' },
+    { name: 'Calls', description: 'WebRTC ICE credentials' },
+    { name: 'Matches', description: 'Likes and mutual matches' },
+    { name: 'Devices', description: 'Push notification device tokens' }
   ],
   paths: {
+    '/': {
+      get: {
+        summary: 'Check the API server',
+        responses: {
+          200: {
+            description: 'Server response.',
+            content: { 'text/plain': { schema: { type: 'string', example: 'API is running with JavaScript and MongoDB!' } } }
+          }
+        }
+      }
+    },
     '/api/auth/signin': {
       post: {
         tags: ['Auth'],
@@ -129,7 +175,7 @@ export const swaggerSpec = {
         tags: ['Profile'],
         security: [{ bearerAuth: [] }],
         summary: 'Update the authenticated user profile',
-        description: 'Send one or more profile fields. Account and security fields such as email, role, verification state, and password are not accepted.',
+        description: 'fullName, gender, and aboutYou are required even for a PATCH. Account and security fields such as email, role, verification state, and password are not accepted.',
         requestBody: jsonRequest('UpdateProfileDTO'),
         responses: {
           200: jsonResponse('Profile updated successfully.', 'UpdateProfileResponseDTO'),
@@ -144,7 +190,7 @@ export const swaggerSpec = {
         tags: ['Pools'],
         security: [{ bearerAuth: [] }],
         summary: 'List pools available to the authenticated user',
-        description: 'Each result includes a pool, the first open room (if any), the active room-member count, and whether this user has a registration/verification record.',
+        description: 'Returns upcoming and active pools, excluding the pool in which the user currently has a room membership. Each result includes the first open room, member count, and whether a selfie was submitted in the current window. This flag does not imply biometric verification.',
         responses: {
           200: jsonResponse('Available pools and current room details.', 'AvailablePoolsResponseDTO'),
           401: jsonResponse('A valid access token is required.', 'ErrorResponseDTO'),
@@ -172,25 +218,13 @@ export const swaggerSpec = {
         tags: ['Pools'],
         security: [{ bearerAuth: [] }],
         summary: 'Register the authenticated user for a pool',
-        description: 'Free pools are registered immediately. Paid pools return a payment reference for checkout. The selfie URL is optional at registration.',
-        parameters: [{
-          name: 'poolId',
-          in: 'path',
-          required: true,
-          schema: { type: 'string' }
-        }],
-        requestBody: {
-          required: false,
-          content: {
-            'application/json': {
-              schema: { $ref: '#/components/schemas/RegisterPoolDTO' }
-            }
-          }
-        },
+        description: 'Requires a complete profile. Free registrations are confirmed immediately; paid registrations remain pending and return a payment reference. No payment-provider callback is currently registered. Registration is allowed before and during a pool until it closes. No request body is required.',
+        parameters: [idParameter('poolId')],
         responses: {
           200: jsonResponse('Registration created or returned.', 'RegisterPoolResponseDTO'),
           401: jsonResponse('A valid access token is required.', 'ErrorResponseDTO'),
-          400: jsonResponse('The pool does not exist or has ended.', 'ErrorResponseDTO'),
+          400: jsonResponse('The ID or profile is invalid, or the pool has ended.', 'ErrorResponseDTO'),
+          404: jsonResponse('Pool not found.', 'ErrorResponseDTO'),
           500: jsonResponse('Unable to register for the pool.', 'ErrorResponseDTO')
         }
       }
@@ -200,72 +234,183 @@ export const swaggerSpec = {
         tags: ['Pools'],
         security: [{ bearerAuth: [] }],
         summary: 'List pools registered by the authenticated user',
-        description: 'Returns registered pools whose current status is upcoming or active. Includes payment status, registration time, selfie state, waiting-room eligibility, pool details, and current room when present.',
+        description: 'Returns confirmed free or paid registrations, including completed pools. Pending registrations are excluded. Includes selfie state, waiting-room eligibility, pool details, and current room when present.',
         responses: {
           200: jsonResponse('Registered pools.', 'RegisteredPoolsResponseDTO'),
           401: jsonResponse('A valid access token is required.', 'ErrorResponseDTO'),
-          500: jsonResponse('Unable to load registered pools.', 'ErrorResponseDTO')
+          500: { description: 'Unable to load registered pools; the response is handled by Express error handling.' }
+        }
+      }
+    },
+    '/api/pools/{poolId}/selfie': {
+      post: {
+        tags: ['Pools'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Upload a selfie for a pool',
+        description: 'Submit the raw JPEG, PNG, or WebP image as the request body, not multipart form data. Maximum 5 MB. Accepted from 30 minutes before the pool starts until it ends, for confirmed registrations only. Images are stored privately; this does not verify liveness or identity.',
+        parameters: [idParameter('poolId')],
+        requestBody: {
+          required: true,
+          content: {
+            'image/jpeg': { schema: { type: 'string', format: 'binary' } },
+            'image/png': { schema: { type: 'string', format: 'binary' } },
+            'image/webp': { schema: { type: 'string', format: 'binary' } }
+          }
+        },
+        responses: {
+          200: jsonResponse('Selfie saved.', 'SelfieUploadResponseDTO'),
+          400: jsonResponse('Invalid pool ID or image.', 'ErrorResponseDTO'),
+          401: jsonResponse('A valid access token is required.', 'ErrorResponseDTO'),
+          403: jsonResponse('The selfie window has not opened or registration is not confirmed.', 'ErrorResponseDTO'),
+          404: jsonResponse('Pool not found.', 'ErrorResponseDTO'),
+          409: jsonResponse('The pool is completed.', 'ErrorResponseDTO'),
+          413: jsonResponse('Image exceeds the size limit.', 'ErrorResponseDTO'),
+          415: jsonResponse('Unsupported image content type or encoding.', 'ErrorResponseDTO'),
+          500: jsonResponse('Unable to save the selfie.', 'ErrorResponseDTO'),
+          503: jsonResponse('Private storage is not configured.', 'ErrorResponseDTO')
+        }
+      }
+    },
+    '/api/pools/{poolId}/rooms/{roomId}/ice': {
+      get: {
+        tags: ['Calls'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Get WebRTC ICE servers',
+        description: 'Returns short-lived STUN/TURN credentials for a connected member in a currently active round. The credentials expire after one hour.',
+        parameters: [idParameter('poolId'), idParameter('roomId')],
+        responses: {
+          200: jsonResponse('ICE servers.', 'IceServersResponseDTO'),
+          400: jsonResponse('Invalid pool or room ID.', 'ErrorResponseDTO'),
+          401: jsonResponse('A valid access token is required.', 'ErrorResponseDTO'),
+          403: jsonResponse('A connected membership in an active round is required.', 'ErrorResponseDTO'),
+          500: jsonResponse('Unable to configure the call relay.', 'ErrorResponseDTO'),
+          503: jsonResponse('TURN is not configured.', 'ErrorResponseDTO')
+        }
+      }
+    },
+    '/api/pools/devices': {
+      post: {
+        tags: ['Devices'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Register or update an FCM device token',
+        description: 'Associates the token with the authenticated user and platform. Register again after the token rotates.',
+        requestBody: jsonRequest('DeviceRegistrationDTO'),
+        responses: {
+          200: jsonResponse('Device registered.', 'SimpleSuccessResponseDTO'),
+          400: jsonResponse('Token or platform is invalid.', 'ErrorResponseDTO'),
+          401: jsonResponse('A valid access token is required.', 'ErrorResponseDTO'),
+          500: jsonResponse('Unable to register the device.', 'ErrorResponseDTO')
+        }
+      },
+      delete: {
+        tags: ['Devices'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Remove an FCM device token',
+        description: 'Removes the token only if it belongs to the authenticated user; also succeeds if no matching token exists.',
+        requestBody: jsonRequest('DeviceTokenDTO'),
+        responses: {
+          200: jsonResponse('Device removed or already absent.', 'SimpleSuccessResponseDTO'),
+          400: jsonResponse('Token is invalid.', 'ErrorResponseDTO'),
+          401: jsonResponse('A valid access token is required.', 'ErrorResponseDTO'),
+          500: jsonResponse('Unable to remove the device.', 'ErrorResponseDTO')
+        }
+      }
+    },
+    '/api/pools/{poolId}/rooms/{roomId}/likes': {
+      post: {
+        tags: ['Matches'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Like a participant from a completed room',
+        description: 'The two users must have been paired in the completed room. Repeated likes are accepted. A match is created when both like each other.',
+        parameters: [idParameter('poolId'), idParameter('roomId')],
+        requestBody: jsonRequest('LikeRequestDTO'),
+        responses: {
+          200: jsonResponse('Like recorded; matched is true only for mutual likes.', 'LikeResponseDTO'),
+          400: jsonResponse('Invalid identifiers or a self-like.', 'ErrorResponseDTO'),
+          401: jsonResponse('A valid access token is required.', 'ErrorResponseDTO'),
+          403: jsonResponse('The room is not completed or the participants were not paired.', 'ErrorResponseDTO'),
+          500: jsonResponse('Unable to record the like.', 'ErrorResponseDTO')
+        }
+      }
+    },
+    '/api/pools/matches': {
+      get: {
+        tags: ['Matches'],
+        security: [{ bearerAuth: [] }],
+        summary: 'List the authenticated user’s matches',
+        responses: {
+          200: jsonResponse('Mutual matches, newest first.', 'MatchesResponseDTO'),
+          401: jsonResponse('A valid access token is required.', 'ErrorResponseDTO'),
+          500: jsonResponse('Unable to load matches.', 'ErrorResponseDTO')
         }
       }
     }
   },
   'x-socketio': {
-    description: 'Socket.IO server is served on the same origin as the HTTP API. The current Socket.IO middleware expects a JWT in auth.token or an Authorization: Bearer header and verifies it using JWT_SECRET.',
+    description: 'Socket.IO uses the API origin and an access token in auth.token or an Authorization: Bearer header. Events are not HTTP endpoints. Signal events are relayed only to the current partner; the supplied round must be the current one.',
     events: {
       'room:join': {
         direction: 'client-to-server',
-        payload: {
-          type: 'object',
-          required: ['poolId'],
-          properties: {
-            poolId: { type: 'string', description: 'Pool to join.' },
-            selfieUrl: { type: 'string', format: 'uri', description: 'Required the first time a user verifies for a pool.' }
-          }
-        },
-        emits: ['room:error', 'room:waiting_update', 'room:started']
+        payload: { type: 'object', required: ['poolId'], properties: { poolId: { type: 'string' } } },
+        emits: ['room:joined', 'room:error', 'room:waiting_update', 'room:started', 'call:round']
       },
       'room:leave': {
         direction: 'client-to-server',
-        payload: { type: 'object', additionalProperties: false },
-        description: 'Leave the current waiting room. The same cleanup also runs on socket disconnect.',
-        emits: ['room:waiting_update']
+        description: 'No payload required. Leaving or disconnecting releases an open-room seat; a started-room membership is retained for reconnecting.'
       },
-      'room:waiting_update': {
-        direction: 'server-to-client',
-        payload: {
-          type: 'object',
-          required: ['roomId', 'roomNumber', 'status', 'maleCount', 'femaleCount', 'totalUsers'],
-          properties: {
-            roomId: { type: 'string' },
-            roomNumber: { type: 'integer' },
-            status: { type: 'string', enum: ['open', 'started'] },
-            maleCount: { type: 'integer', minimum: 0, maximum: 5 },
-            femaleCount: { type: 'integer', minimum: 0, maximum: 5 },
-            totalUsers: { type: 'integer', minimum: 0, maximum: 10 }
-          }
-        }
-      },
+      'room:joined': { direction: 'server-to-client', payload: { $ref: '#/components/schemas/RoomJoinedEvent' } },
+      'room:waiting_update': { direction: 'server-to-client', payload: { $ref: '#/components/schemas/RoomWaitingEvent' } },
       'room:started': {
         direction: 'server-to-client',
         payload: {
           type: 'object',
-          required: ['roomId', 'roomNumber'],
+          required: ['roomId', 'roomNumber', 'startsAt'],
           properties: {
             roomId: { type: 'string' },
             roomNumber: { type: 'integer' },
-            message: { type: 'string' }
+            startsAt: { type: 'string', format: 'date-time' }
           }
-        },
-        description: 'Emitted when the room reaches five male and five female participants, or when an existing started room is rejoined.'
-      },
-      'room:error': {
-        direction: 'server-to-client',
-        payload: {
-          type: 'object',
-          required: ['message'],
-          properties: { message: { type: 'string' } }
         }
-      }
+      },
+      'room:selfie_required': { direction: 'server-to-client', payload: { $ref: '#/components/schemas/PoolRoomEvent' } },
+      'room:closed': { direction: 'server-to-client', payload: { $ref: '#/components/schemas/PoolRoomEvent' } },
+      'room:completed': { direction: 'server-to-client', payload: { $ref: '#/components/schemas/PoolRoomEvent' } },
+      'room:error': { direction: 'server-to-client', payload: { $ref: '#/components/schemas/RoomErrorEvent' } },
+      'pool:activated': {
+        direction: 'server-to-client',
+        payload: { type: 'object', required: ['poolId', 'title', 'status'], properties: {
+          poolId: { type: 'string' }, title: { type: 'string' }, status: { type: 'string', enum: ['active'] }
+        } }
+      },
+      'pool:completed': {
+        direction: 'server-to-client',
+        payload: { type: 'object', required: ['poolId', 'status'], properties: {
+          poolId: { type: 'string' }, status: { type: 'string', enum: ['completed'] }
+        } }
+      },
+      'call:round': { direction: 'server-to-client', payload: { $ref: '#/components/schemas/CallRoundEvent' } },
+      'call:ready': {
+        direction: 'bidirectional',
+        description: 'The server adds senderId when relaying to the current partner.',
+        payload: { $ref: '#/components/schemas/CallReadyEvent' }
+      },
+      'call:offer': {
+        direction: 'bidirectional',
+        description: 'body.type must be offer; the SDP is limited to 64 KiB. The server adds senderId on relay.',
+        payload: { $ref: '#/components/schemas/CallDescriptionEvent' }
+      },
+      'call:answer': {
+        direction: 'bidirectional',
+        description: 'body.type must be answer; the SDP is limited to 64 KiB. The server adds senderId on relay.',
+        payload: { $ref: '#/components/schemas/CallDescriptionEvent' }
+      },
+      'call:ice': {
+        direction: 'bidirectional',
+        description: 'The server adds senderId on relay. The candidate body is limited to 8 KiB.',
+        payload: { $ref: '#/components/schemas/CallIceEvent' }
+      },
+      'call:error': { direction: 'server-to-client', payload: { $ref: '#/components/schemas/CallErrorEvent' } },
+      'match:created': { direction: 'server-to-client', payload: { $ref: '#/components/schemas/MatchCreatedEvent' } }
     }
   },
   components: {
@@ -359,6 +504,7 @@ export const swaggerSpec = {
       },
       VerifyEmailDTO: {
         type: 'object',
+        description: 'Use type REGISTRATION to complete account verification and receive tokens. Other nonempty types return an empty data object after OTP validation.',
         required: ['email', 'otp', 'type'],
         properties: {
           email: { type: 'string', format: 'email' },
@@ -385,15 +531,18 @@ export const swaggerSpec = {
         properties: {
           success: { type: 'boolean', example: true },
           message: { type: 'string', example: 'Email has been verified successfully.' },
-          data: { $ref: '#/components/schemas/VerifiedEmailDTO' }
+          data: {
+            description: 'For type REGISTRATION, contains the verified user and tokens; other types return an empty object.',
+            oneOf: [{ $ref: '#/components/schemas/VerifiedEmailDTO' }, { type: 'object', maxProperties: 0 }]
+          }
         }
       },
       ErrorResponseDTO: errorResponse,
       UpdateProfileDTO: {
         type: 'object',
         additionalProperties: false,
-        minProperties: 1,
-        description: 'All fields are optional, but at least one must be provided. Interests are validated against the server-configured allowed values.',
+        required: ['fullName', 'gender', 'aboutYou'],
+        description: 'fullName, gender, and aboutYou are required. Other profile fields are optional.',
         properties: {
           fullName: { type: 'string', minLength: 2, maxLength: 100 },
           age: { type: 'integer', minimum: 18, maximum: 100 },
@@ -404,7 +553,12 @@ export const swaggerSpec = {
             type: 'array',
             minItems: 1,
             uniqueItems: true,
-            items: { type: 'string' }
+            items: { type: 'string', enum: [
+              'Music', 'Art', 'Photography', 'Writing', 'Fashion', 'Film & TV',
+              'Travel', 'Fitness', 'Cooking', 'Dancing', 'Gaming', 'Reading',
+              'Food', 'Night Life', 'Nature', 'Pets', 'Adventure', 'Personal Growth',
+              'Technology', 'Business', 'Design', 'Science', 'Entrepreneurship'
+            ] }
           },
           relationshipGoal: {
             type: 'string',
@@ -496,7 +650,7 @@ export const swaggerSpec = {
           title: { type: 'string', maxLength: 120 },
           description: { type: 'string', maxLength: 5000 },
           imageUrl: { type: 'string', format: 'uri' },
-          startsAt: { type: 'string', format: 'date-time' },
+          startsAt: { type: 'string', format: 'date-time', description: 'Must be in the future.' },
           isPaid: { type: 'boolean' },
           price: { type: 'number', minimum: 0, description: 'Required and greater than zero when isPaid is true.' }
         }
@@ -557,17 +711,6 @@ export const swaggerSpec = {
           data: { type: 'array', items: { $ref: '#/components/schemas/AvailablePoolItemDTO' } }
         }
       },
-      RegisterPoolDTO: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          selfieUrl: {
-            type: 'string',
-            format: 'uri',
-            description: 'Optional selfie URL. A selfie may also be submitted later.'
-          }
-        }
-      },
       PoolVerificationDTO: {
         type: 'object',
         properties: {
@@ -584,13 +727,13 @@ export const swaggerSpec = {
       },
       RegisterPoolResultDTO: {
         type: 'object',
-        required: ['requiresPayment', 'verification'],
+        required: ['requiresPayment'],
         properties: {
           requiresPayment: { type: 'boolean' },
           paymentReference: { type: 'string', description: 'Present for paid pool registrations.' },
           amount: { type: 'number', description: 'Pool price, present for paid pool registrations.' },
           currency: { type: 'string', description: 'Pool currency, defaults to NGN when not configured.' },
-          verification: { $ref: '#/components/schemas/PoolVerificationDTO' }
+          verification: { allOf: [{ $ref: '#/components/schemas/PoolVerificationDTO' }], description: 'Returned for existing confirmed registrations and pending paid registrations; omitted for a newly confirmed free registration.' }
         }
       },
       RegisterPoolResponseDTO: {
@@ -631,12 +774,12 @@ export const swaggerSpec = {
               description: { type: 'string' },
               imageUrl: { type: 'string', format: 'uri' },
               startsAt: { type: 'string', format: 'date-time' },
-              status: { type: 'string', enum: ['upcoming', 'active'] },
+              status: { type: 'string', enum: ['upcoming', 'active', 'completed'] },
               isPaid: { type: 'boolean' },
               price: { type: 'number', minimum: 0 },
               currency: { type: 'string' },
               totalRegisteredUsers: { type: 'integer', minimum: 0 },
-              owner: { $ref: '#/components/schemas/PoolOwnerDTO' }
+              owner: { allOf: [{ $ref: '#/components/schemas/PoolOwnerDTO' }], nullable: true }
             }
           },
           currentRoom: {
@@ -651,7 +794,7 @@ export const swaggerSpec = {
         properties: {
           roomId: { type: 'string' },
           roomNumber: { type: 'integer' },
-          status: { type: 'string', enum: ['open', 'started'] },
+          status: { type: 'string', enum: ['open', 'started', 'completed', 'closed'] },
           maleCount: { type: 'integer', minimum: 0, maximum: 5 },
           femaleCount: { type: 'integer', minimum: 0, maximum: 5 }
         }
@@ -664,6 +807,177 @@ export const swaggerSpec = {
           data: { type: 'array', items: { $ref: '#/components/schemas/RegisteredPoolItemDTO' } }
         }
       },
+      SimpleSuccessResponseDTO: {
+        type: 'object', required: ['success'],
+        properties: { success: { type: 'boolean', example: true } }
+      },
+      SelfieUploadResponseDTO: {
+        type: 'object', required: ['success', 'submittedAt'],
+        properties: {
+          success: { type: 'boolean', example: true },
+          submittedAt: { type: 'string', format: 'date-time' }
+        }
+      },
+      IceServersResponseDTO: successResponse('IceServersDTO'),
+      IceServersDTO: {
+        type: 'object', required: ['iceServers', 'expiresIn'],
+        properties: {
+          iceServers: {
+            type: 'array',
+            items: {
+              type: 'object', required: ['urls'],
+              properties: {
+                urls: { type: 'array', items: { type: 'string' } },
+                username: { type: 'string', description: 'Present for TURN servers.' },
+                credential: { type: 'string', description: 'Present for TURN servers.' }
+              }
+            }
+          },
+          expiresIn: { type: 'integer', example: 3600, description: 'Credential lifetime in seconds.' }
+        }
+      },
+      DeviceTokenDTO: {
+        type: 'object', required: ['token'],
+        properties: { token: { type: 'string', minLength: 1, maxLength: 4096 } }
+      },
+      DeviceRegistrationDTO: {
+        type: 'object', required: ['token', 'platform'],
+        properties: {
+          token: { type: 'string', minLength: 1, maxLength: 4096 },
+          platform: { type: 'string', enum: ['android', 'ios'] }
+        }
+      },
+      LikeRequestDTO: {
+        type: 'object', required: ['userId'],
+        properties: { userId: { type: 'string', pattern: '^[a-fA-F0-9]{24}$' } }
+      },
+      LikeResponseDTO: {
+        type: 'object', required: ['success', 'data'],
+        properties: {
+          success: { type: 'boolean', example: true },
+          data: {
+            oneOf: [
+              { type: 'object', required: ['matched'], properties: { matched: { type: 'boolean', enum: [false] } } },
+              { type: 'object', required: ['matched', 'roomId', 'userIds'], properties: {
+                matched: { type: 'boolean', enum: [true] },
+                roomId: { type: 'string' },
+                userIds: { type: 'array', minItems: 2, maxItems: 2, items: { type: 'string' } }
+              } }
+            ]
+          }
+        }
+      },
+      MatchesResponseDTO: {
+        type: 'object', required: ['success', 'data'],
+        properties: {
+          success: { type: 'boolean', example: true },
+          data: { type: 'array', items: { $ref: '#/components/schemas/MatchDTO' } }
+        }
+      },
+      MatchDTO: {
+        type: 'object',
+        properties: {
+          _id: { type: 'string', description: 'Composite room and participant identifier.' },
+          roomId: { type: 'string' },
+          users: { type: 'array', items: { type: 'string' } },
+          createdAt: { type: 'string', format: 'date-time' },
+          updatedAt: { type: 'string', format: 'date-time' }
+        }
+      },
+      RoomRoundDTO: {
+        type: 'object', required: ['startsAt', 'endsAt', 'pairs'],
+        properties: {
+          startsAt: { type: 'string', format: 'date-time' },
+          endsAt: { type: 'string', format: 'date-time' },
+          pairs: { type: 'array', items: {
+            type: 'object', required: ['maleId', 'femaleId'],
+            properties: { maleId: { type: 'string' }, femaleId: { type: 'string' } }
+          } }
+        }
+      },
+      RoomWaitingEvent: {
+        type: 'object', required: ['roomId', 'roomNumber', 'status', 'maleCount', 'femaleCount', 'totalUsers'],
+        properties: {
+          roomId: { type: 'string' },
+          roomNumber: { type: 'integer' },
+          status: { type: 'string', enum: ['open', 'started', 'completed', 'closed'] },
+          maleCount: { type: 'integer', minimum: 0, maximum: 5 },
+          femaleCount: { type: 'integer', minimum: 0, maximum: 5 },
+          totalUsers: { type: 'integer', minimum: 0, maximum: 10 }
+        }
+      },
+      RoomJoinedEvent: {
+        allOf: [
+          { $ref: '#/components/schemas/RoomWaitingEvent' },
+          { type: 'object', required: ['reconnectedToStarted'],
+            properties: {
+              reconnectedToStarted: { type: 'boolean' },
+              round: { allOf: [{ $ref: '#/components/schemas/CallRoundEvent' }], nullable: true,
+                description: 'Current round, when present; can be null or omitted outside an active round.' }
+            }
+          }
+        ]
+      },
+      PoolRoomEvent: {
+        type: 'object', required: ['poolId', 'roomId'],
+        properties: { poolId: { type: 'string' }, roomId: { type: 'string' } }
+      },
+      RoomErrorEvent: {
+        type: 'object', required: ['message', 'statusCode'],
+        properties: { message: { type: 'string' }, statusCode: { type: 'integer' } }
+      },
+      CallRoundEvent: {
+        type: 'object', required: ['roomId', 'round', 'startsAt', 'endsAt', 'partnerId', 'initiator'],
+        properties: {
+          roomId: { type: 'string' },
+          round: { type: 'integer', minimum: 1, maximum: 5 },
+          startsAt: { type: 'string', format: 'date-time' },
+          endsAt: { type: 'string', format: 'date-time' },
+          partnerId: { type: 'string' },
+          initiator: { type: 'boolean', description: 'This client is the designated WebRTC offer initiator.' }
+        }
+      },
+      CallReadyEvent: {
+        type: 'object', required: ['roomId', 'round'],
+        properties: {
+          roomId: { type: 'string' }, round: { type: 'integer', minimum: 1 },
+          senderId: { type: 'string', description: 'Present in the server relay.' }
+        }
+      },
+      CallDescriptionEvent: {
+        type: 'object', required: ['roomId', 'round', 'body'],
+        properties: {
+          roomId: { type: 'string' }, round: { type: 'integer', minimum: 1 },
+          senderId: { type: 'string', description: 'Present in the server relay.' },
+          body: { type: 'object', required: ['type', 'sdp'], properties: {
+            type: { type: 'string', enum: ['offer', 'answer'] }, sdp: { type: 'string' }
+          } }
+        }
+      },
+      CallIceEvent: {
+        type: 'object', required: ['roomId', 'round', 'body'],
+        properties: {
+          roomId: { type: 'string' }, round: { type: 'integer', minimum: 1 },
+          senderId: { type: 'string', description: 'Present in the server relay.' },
+          body: { type: 'object', required: ['candidate'], properties: {
+            candidate: { type: 'string', nullable: true },
+            sdpMid: { type: 'string', nullable: true },
+            sdpMLineIndex: { type: 'integer', nullable: true, minimum: 0, maximum: 65535 },
+            usernameFragment: { type: 'string', nullable: true }
+          } }
+        }
+      },
+      CallErrorEvent: {
+        type: 'object', required: ['code', 'message'],
+        properties: { code: { type: 'string' }, message: { type: 'string' } }
+      },
+      MatchCreatedEvent: {
+        type: 'object', required: ['roomId', 'userIds'],
+        properties: {
+          roomId: { type: 'string' },
+          userIds: { type: 'array', minItems: 2, maxItems: 2, items: { type: 'string' } }
+        }
+      },
       RoomDTO: {
         type: 'object',
         description: 'Room model. Memberships are stored separately and room counts are capped at five per gender.',
@@ -674,7 +988,10 @@ export const swaggerSpec = {
           roomNumber: { type: 'integer' },
           maleCount: { type: 'integer', minimum: 0, maximum: 5 },
           femaleCount: { type: 'integer', minimum: 0, maximum: 5 },
-          status: { type: 'string', enum: ['open', 'started'] },
+          status: { type: 'string', enum: ['open', 'started', 'completed', 'closed'] },
+          startedAt: { type: 'string', format: 'date-time', nullable: true },
+          lastAnnouncedRound: { type: 'integer', minimum: 0, maximum: 5 },
+          rounds: { type: 'array', items: { $ref: '#/components/schemas/RoomRoundDTO' } },
           createdAt: { type: 'string', format: 'date-time' },
           updatedAt: { type: 'string', format: 'date-time' }
         }
